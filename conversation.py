@@ -32,6 +32,7 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.util import ulid
 
 from . import devices as dev
+from . import intake
 from . import komora
 from . import loudness
 from .catalog import Command, build_catalog, describe_slots, yes_no
@@ -120,6 +121,8 @@ class VoiceAgent(conversation.ConversationEntity):
         self._who: tuple[str, str | None] = ("", None)
         # the room the agent picked by itself, per conversation, for «ні, на кухні»
         self._last_auto: dict[str, tuple[str, str, str, list[str], float]] = {}
+        # приймання in progress, per speaker (person or satellite)
+        self.intake: dict[str, intake.Session] = {}
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
@@ -207,10 +210,11 @@ class VoiceAgent(conversation.ConversationEntity):
                             "value": "значення", "name": "назва", "kind": "група"},
                     required=[sl["name"] for sl in spec["slots"] if sl.get("required")])
         if komora.available(self.hass):
-            for spec in komora.build_intents():
+            for spec in [*komora.build_intents(), intake.START_INTENT]:
                 intents.append(spec)
                 commands[spec["name"]] = Command(
-                    script=spec["name"], title=komora.TITLES[spec["name"]], fields=komora.FIELDS,
+                    script=spec["name"], title=komora.TITLES.get(spec["name"], "Приймання"),
+                    fields=komora.FIELDS,
                     required=[sl["name"] for sl in spec["slots"] if sl.get("required")])
         return intents, commands
 
@@ -286,6 +290,12 @@ class VoiceAgent(conversation.ConversationEntity):
         self._correcting = False
         follow = bool(pending and pending.follow)
         quiet = silent or follow  # nothing recognised -> just stop listening
+
+        self.intake = {k: v for k, v in self.intake.items()
+                       if now - v.heard < intake.KEEP_S}
+        session = self.intake.get(who or conv_id)
+        if session is not None and session.listening:
+            return await self._intake_turn(user_input, conv_id, text, session)
 
         reply = _Reply(user_input.language)
         if not text or text == FOLLOW_UP_SILENCE:
@@ -410,6 +420,12 @@ class VoiceAgent(conversation.ConversationEntity):
                                                options=options))
                     reply.ask(question)
                     return
+                continue
+
+            if command.script == intake.START:
+                reply.say(await self._intake_start(user_input, conv_id))
+                reply.keep_listening()
+                self._turn_ok = True
                 continue
 
             if command.script.startswith(komora.PREFIX):
@@ -581,6 +597,149 @@ class VoiceAgent(conversation.ConversationEntity):
             return ["Так", "Ні"]
         return []
 
+    # --- приймання -------------------------------------------------------------------
+
+    async def _intake_start(self, user_input: conversation.ConversationInput,
+                            conv_id: str) -> str:
+        who, home, _ = self.who(user_input)
+        key = who or conv_id
+        session = self.intake.get(key)
+        if session is None:
+            session = self.intake[key] = intake.Session(key, chats=self._intake_chats(
+                user_input, conv_id, who, home))
+            await self._intake_mirror(session)
+            return "Приймання. Називай, що прийшло, а в кінці скажи «все»."
+        session.heard = time.monotonic()
+        session.confirming = False
+        await self._intake_mirror(session)
+        return f"Продовжуємо приймання, уже {len(session.lines)} поз."
+
+    def _intake_chats(self, user_input: conversation.ConversationInput, conv_id: str,
+                      who: str, home: str | None) -> list[int]:
+        """Where to mirror the draft: the Telegram chat it came from, the speaker's chat,
+        or (a satellite) the chats of the people living in its room, else everyone's."""
+        bridge = self.hass.data.get(DOMAIN, {}).get(f"telegram_{self.entry.entry_id}")
+        if bridge is None:
+            return []
+        if conv_id.startswith("tg-"):
+            try:
+                return [int(conv_id.split("-")[1])]
+            except (IndexError, ValueError):
+                return []
+        if who.startswith("person."):
+            return [tg for tg, p in bridge.users.items() if p == who]
+        try:
+            homes = parse_home_areas(self._opt(CONF_HOME_AREAS, ""))
+        except HomeAreasError:
+            homes = {}
+        room = [p for p, area in homes.items() if home and self._area_name(area) == home]
+        chats = [tg for tg, p in bridge.users.items() if p in room]
+        return chats or list(bridge.users)
+
+    async def _intake_mirror(self, session: intake.Session, final: str = "") -> None:
+        bridge = self.hass.data.get(DOMAIN, {}).get(f"telegram_{self.entry.entry_id}")
+        if bridge is None:
+            return
+        text = session.summary() if not final else final
+        for chat in session.chats:
+            try:
+                if chat in session.messages:
+                    await bridge.api("editMessageText", {
+                        "chat_id": chat, "message_id": session.messages[chat], "text": text},
+                        timeout=10)
+                else:
+                    sent = await bridge.api("sendMessage", {"chat_id": chat, "text": text},
+                                            timeout=10)
+                    if isinstance(sent, dict) and "message_id" in sent:
+                        session.messages[chat] = sent["message_id"]
+            except ServiceError as err:
+                if "not modified" not in str(err):
+                    _LOGGER.debug("intake mirror to %s: %s", chat, err)
+
+    async def _intake_turn(self, user_input: conversation.ConversationInput, conv_id: str,
+                           text: str, s: intake.Session) -> conversation.ConversationResult:
+        reply = _Reply(user_input.language)
+        reply.keep_listening()
+        if not text or text == FOLLOW_UP_SILENCE:
+            reply.quiet()  # nobody spoke: listen on (the session times out by itself)
+            return reply.result(conv_id)
+        s.heard = time.monotonic()
+        n = intake.norm(text)
+
+        if n in intake.CANCEL:
+            self.intake.pop(s.who, None)
+            await self._intake_mirror(s, "📦 Приймання скасовано, нічого не записано.")
+            reply = _Reply(user_input.language)
+            reply.say("Приймання скасовано, нічого не записала.")
+            return reply.result(conv_id)
+
+        if s.confirming:
+            answer = yes_no(text)
+            if answer is True:
+                self.intake.pop(s.who, None)
+                speech = await intake.commit(self.hass, s, user_input.context)
+                await self._intake_mirror(s, "✅ " + speech + "\n" + "\n".join(
+                    f"{i}. {line.text()}" for i, line in enumerate(s.lines, 1)))
+                reply = _Reply(user_input.language)
+                reply.say(speech)
+                self._turn_ok = True
+                return reply.result(conv_id)
+            s.confirming = False
+            await self._intake_mirror(s)
+            if answer is False:
+                reply.say("Добре, продовжуємо.")
+                return reply.result(conv_id)
+
+        if n in intake.END:
+            if not s.lines:
+                self.intake.pop(s.who, None)
+                await self._intake_mirror(s, "📦 Приймання: нічого не названо.")
+                reply = _Reply(user_input.language)
+                reply.say("Нічого не назвали, приймання закрила.")
+                return reply.result(conv_id)
+            s.confirming = True
+            self._ask(conv_id, Pending("confirm", "Записати?"))  # Так / Ні buttons in Telegram
+            await self._intake_mirror(s)
+            names = ", ".join(line.item for line in s.lines[:5])
+            more = f" і ще {len(s.lines) - 5}" if len(s.lines) > 5 else ""
+            reply.say(f"{len(s.lines)} поз.: {names}{more}. Записати?")
+            return reply.result(conv_id)
+
+        if n in intake.DROP_LAST:
+            if s.lines:
+                gone = s.lines.pop()
+                await self._intake_mirror(s)
+                reply.say(f"Прибрала: {gone.item}.")
+            else:
+                reply.quiet()
+            return reply.result(conv_id)
+
+        correcting = (n.startswith("ні ") or n.startswith("не ")) and bool(s.lines)
+        phrase = text.split(None, 1)[1] if correcting and len(text.split(None, 1)) > 1 else text
+        recent = "; ".join(line.text() for line in s.lines[-3:])
+        context = ("Триває приймання товару: людина розбирає покупки і називає, що прийшло. "
+                   + (f"Останні позиції: {recent}." if recent else ""))
+        try:
+            found = intake.lines_from(
+                await self._client.match(phrase, [intake.ITEM_INTENT], context, conv_id))
+        except ServiceError as err:
+            _LOGGER.warning("voice service: %s", err)
+            reply.say("Не чую сервіс розпізнавання, повтори.")
+            return reply.result(conv_id)
+        if not found:
+            reply.quiet()  # not about goods: someone talking nearby
+            return reply.result(conv_id)
+        if correcting:
+            s.lines[-1] = found[0]
+            found = found[:1]
+            reply.say("Виправила: " + found[0].text() + ".")
+        else:
+            s.lines.extend(found)
+            reply.say(", ".join(line.text() for line in found) + ".")
+        await self._intake_mirror(s)
+        self._turn_ok = True
+        return reply.result(conv_id)
+
     def _ask(self, conv_id: str, pending: Pending) -> None:
         pending.expires = time.monotonic() + PENDING_TTL_S
         self._pending[conv_id] = pending
@@ -615,6 +774,7 @@ class _Reply:
         self._parts: list[str] = []
         self._continue = False
         self._error = False
+        self._quiet = False
 
     def say(self, text: str) -> None:
         if text:
@@ -627,6 +787,10 @@ class _Reply:
     def keep_listening(self) -> None:
         self._continue = True
 
+    def quiet(self) -> None:
+        """No words at all (not even «Готово.»)."""
+        self._quiet = True
+
     def error(self, text: str) -> None:
         self._error = True
         self.say(text)
@@ -636,7 +800,7 @@ class _Reply:
         if self._error:
             self.response.async_set_error(intent.IntentResponseErrorCode.NO_INTENT_MATCH, speech)
         else:
-            self.response.async_set_speech(speech or "Готово.")
+            self.response.async_set_speech(speech or ("" if self._quiet else "Готово."))
         return conversation.ConversationResult(
             response=self.response, conversation_id=conv_id,
             continue_conversation=self._continue,
