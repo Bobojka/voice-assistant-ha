@@ -184,29 +184,3 @@ async def test_group_chats_are_ignored(hass, bridge, aioclient_mock):
     assert not [c for c in aioclient_mock.mock_calls if "/v1/match" in str(c[1])]
     assert sent(aioclient_mock, "setMessageReaction") == []
 
-
-async def test_intake_draft_is_one_edited_message(hass, bridge, aioclient_mock):
-    from custom_components.voice_assistant_ha import intake
-    from test_komora import fake_komora
-    b, _, _ = bridge
-    hass.data[DOMAIN][f"telegram_{b.entry.entry_id}"] = b
-    fake_komora(hass)
-    for m in ("sendChatAction", "editMessageText", "setMessageReaction"):
-        aioclient_mock.post(f"{TG}/bot{TOKEN}/{m}", json={"ok": True, "result": True})
-    aioclient_mock.post(f"{TG}/bot{TOKEN}/sendMessage", json={"ok": True, "result": {"message_id": 77}})
-
-    aioclient_mock.post(f"{URL}/v1/match", json={"matches": [
-        {"intent": intake.START, "slots": {}, "confidence": 0.9, "warnings": []}]})
-    await b.handle(message(983470091, text="приймання"))
-    drafts = [m for m in sent(aioclient_mock, "sendMessage") if m["text"].startswith("📦")]
-    assert len(drafts) == 1 and drafts[0]["chat_id"] == 983470091
-
-    aioclient_mock.clear_requests()
-    for m in ("sendChatAction", "editMessageText", "sendMessage"):
-        aioclient_mock.post(f"{TG}/bot{TOKEN}/{m}", json={"ok": True, "result": {"message_id": 78}})
-    aioclient_mock.post(f"{URL}/v1/match", json={"matches": [
-        {"intent": intake.ITEM, "slots": {"item": "молоко", "qty": 2}, "confidence": 0.9,
-         "warnings": []}]})
-    await b.handle(message(983470091, text="молоко 2"))
-    [edit] = sent(aioclient_mock, "editMessageText")
-    assert edit["message_id"] == 77 and "1. Молоко — 2" in edit["text"]

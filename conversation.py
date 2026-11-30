@@ -22,6 +22,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import MATCH_ALL
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
@@ -601,60 +602,22 @@ class VoiceAgent(conversation.ConversationEntity):
 
     async def _intake_start(self, user_input: conversation.ConversationInput,
                             conv_id: str) -> str:
-        who, home, _ = self.who(user_input)
+        who, _, _ = self.who(user_input)
         key = who or conv_id
         session = self.intake.get(key)
         if session is None:
-            session = self.intake[key] = intake.Session(key, chats=self._intake_chats(
-                user_input, conv_id, who, home))
-            await self._intake_mirror(session)
+            session = self.intake[key] = intake.Session(key)
+            self._intake_publish(session)
             return "Приймання. Називай, що прийшло, а в кінці скажи «все»."
         session.heard = time.monotonic()
         session.confirming = False
-        await self._intake_mirror(session)
+        self._intake_publish(session)
         return f"Продовжуємо приймання, уже {len(session.lines)} поз."
 
-    def _intake_chats(self, user_input: conversation.ConversationInput, conv_id: str,
-                      who: str, home: str | None) -> list[int]:
-        """Where to mirror the draft: the Telegram chat it came from, the speaker's chat,
-        or (a satellite) the chats of the people living in its room, else everyone's."""
-        bridge = self.hass.data.get(DOMAIN, {}).get(f"telegram_{self.entry.entry_id}")
-        if bridge is None:
-            return []
-        if conv_id.startswith("tg-"):
-            try:
-                return [int(conv_id.split("-")[1])]
-            except (IndexError, ValueError):
-                return []
-        if who.startswith("person."):
-            return [tg for tg, p in bridge.users.items() if p == who]
-        try:
-            homes = parse_home_areas(self._opt(CONF_HOME_AREAS, ""))
-        except HomeAreasError:
-            homes = {}
-        room = [p for p, area in homes.items() if home and self._area_name(area) == home]
-        chats = [tg for tg, p in bridge.users.items() if p in room]
-        return chats or list(bridge.users)
-
-    async def _intake_mirror(self, session: intake.Session, final: str = "") -> None:
-        bridge = self.hass.data.get(DOMAIN, {}).get(f"telegram_{self.entry.entry_id}")
-        if bridge is None:
-            return
-        text = session.summary() if not final else final
-        for chat in session.chats:
-            try:
-                if chat in session.messages:
-                    await bridge.api("editMessageText", {
-                        "chat_id": chat, "message_id": session.messages[chat], "text": text},
-                        timeout=10)
-                else:
-                    sent = await bridge.api("sendMessage", {"chat_id": chat, "text": text},
-                                            timeout=10)
-                    if isinstance(sent, dict) and "message_id" in sent:
-                        session.messages[chat] = sent["message_id"]
-            except ServiceError as err:
-                if "not modified" not in str(err):
-                    _LOGGER.debug("intake mirror to %s: %s", chat, err)
+    def _intake_publish(self, session: intake.Session, status: str = "") -> None:
+        """The draft to the «Приймання» sensor (for a screen at the unpacking place)."""
+        async_dispatcher_send(self.hass, intake.SIGNAL, session,
+                              status or ("confirming" if session.confirming else "listening"))
 
     async def _intake_turn(self, user_input: conversation.ConversationInput, conv_id: str,
                            text: str, s: intake.Session) -> conversation.ConversationResult:
@@ -668,7 +631,7 @@ class VoiceAgent(conversation.ConversationEntity):
 
         if n in intake.CANCEL:
             self.intake.pop(s.who, None)
-            await self._intake_mirror(s, "📦 Приймання скасовано, нічого не записано.")
+            self._intake_publish(s, "cancelled")
             reply = _Reply(user_input.language)
             reply.say("Приймання скасовано, нічого не записала.")
             return reply.result(conv_id)
@@ -678,14 +641,13 @@ class VoiceAgent(conversation.ConversationEntity):
             if answer is True:
                 self.intake.pop(s.who, None)
                 speech = await intake.commit(self.hass, s, user_input.context)
-                await self._intake_mirror(s, "✅ " + speech + "\n" + "\n".join(
-                    f"{i}. {line.text()}" for i, line in enumerate(s.lines, 1)))
+                self._intake_publish(s, "done")
                 reply = _Reply(user_input.language)
                 reply.say(speech)
                 self._turn_ok = True
                 return reply.result(conv_id)
             s.confirming = False
-            await self._intake_mirror(s)
+            self._intake_publish(s)
             if answer is False:
                 reply.say("Добре, продовжуємо.")
                 return reply.result(conv_id)
@@ -693,13 +655,13 @@ class VoiceAgent(conversation.ConversationEntity):
         if n in intake.END:
             if not s.lines:
                 self.intake.pop(s.who, None)
-                await self._intake_mirror(s, "📦 Приймання: нічого не названо.")
+                self._intake_publish(s, "cancelled")
                 reply = _Reply(user_input.language)
                 reply.say("Нічого не назвали, приймання закрила.")
                 return reply.result(conv_id)
             s.confirming = True
             self._ask(conv_id, Pending("confirm", "Записати?"))  # Так / Ні buttons in Telegram
-            await self._intake_mirror(s)
+            self._intake_publish(s)
             names = ", ".join(line.item for line in s.lines[:5])
             more = f" і ще {len(s.lines) - 5}" if len(s.lines) > 5 else ""
             reply.say(f"{len(s.lines)} поз.: {names}{more}. Записати?")
@@ -708,7 +670,7 @@ class VoiceAgent(conversation.ConversationEntity):
         if n in intake.DROP_LAST:
             if s.lines:
                 gone = s.lines.pop()
-                await self._intake_mirror(s)
+                self._intake_publish(s)
                 reply.say(f"Прибрала: {gone.item}.")
             else:
                 reply.quiet()
@@ -736,7 +698,7 @@ class VoiceAgent(conversation.ConversationEntity):
         else:
             s.lines.extend(found)
             reply.say(", ".join(line.text() for line in found) + ".")
-        await self._intake_mirror(s)
+        self._intake_publish(s)
         self._turn_ok = True
         return reply.result(conv_id)
 

@@ -75,3 +75,24 @@ async def test_cancel_writes_nothing(hass, setup, aioclient_mock):
     r = await converse(hass, agent_id, "скасуй приймання", conv)
     assert speech(r).startswith("Приймання скасовано")
     assert calls == []
+
+
+async def test_draft_on_the_sensor(hass, setup, aioclient_mock):
+    _, agent_id = setup
+    fake_komora(hass)
+    sensor = next(s.entity_id for s in hass.states.async_all("sensor")
+                  if s.entity_id.endswith("pryimannia") or "intake" in s.entity_id
+                  or s.attributes.get("icon") == "mdi:package-variant-closed")
+    assert hass.states.get(sensor).attributes["status"] == "idle"
+    match(aioclient_mock, intake.START, {})
+    conv = (await converse(hass, agent_id, "приймання")).conversation_id
+    items(aioclient_mock, {"item": "молоко", "qty": 2})
+    await converse(hass, agent_id, "молоко дві", conv)
+    state = hass.states.get(sensor)
+    assert state.state == "слухаю"
+    assert state.attributes["count"] == 1
+    assert "1. Молоко — 2" in state.attributes["markdown"]
+    await converse(hass, agent_id, "все", conv)
+    assert hass.states.get(sensor).state == "записати?"
+    await converse(hass, agent_id, "так", conv)
+    assert hass.states.get(sensor).state == "записано"

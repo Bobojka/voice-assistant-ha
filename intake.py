@@ -4,7 +4,7 @@
 draft («молоко дві пачки», «гречка кілограм»), other talk is ignored. «ні, кефір»
 fixes the last line, «прибери останнє» drops it, «все» -> «N позицій, записати?» ->
 «так» -> every line goes to Комора as a receipt (unknown items are created there).
-The draft is mirrored to Telegram as one message that is edited as it grows.
+The draft is shown by the «Приймання» sensor, for a screen at the unpacking place.
 """
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ from . import komora
 
 _LOGGER = logging.getLogger(__name__)
 
+SIGNAL = "voice_assistant_ha_intake"
 START = f"{komora.PREFIX}intake"
 ITEM = "intake.item"
 
@@ -79,19 +80,19 @@ class Session:
     lines: list[Line] = field(default_factory=list)
     heard: float = field(default_factory=time.monotonic)  # last phrase
     confirming: bool = False
-    chats: list[int] = field(default_factory=list)  # Telegram chats to mirror to
-    messages: dict[int, int] = field(default_factory=dict)  # chat -> our draft message
 
     @property
     def listening(self) -> bool:
         return time.monotonic() - self.heard < LISTEN_S
 
-    def summary(self) -> str:
+    def markdown(self, status: str) -> str:
         lines = "\n".join(f"{i}. {line.text()}" for i, line in enumerate(self.lines, 1))
-        head = f"📦 Приймання — {len(self.lines)} поз." if self.lines else "📦 Приймання"
-        tail = ("«так» — записати в Комору, «ні» — продовжити." if self.confirming
-                else "Називай, що прийшло. «Все» — записати.")
-        return f"{head}\n{lines or '(поки порожньо)'}\n\n{tail}"
+        head = {"listening": "📦 **Приймання**", "confirming": "📦 **Приймання — записати?**",
+                "done": "✅ **Записано в Комору**", "cancelled": "✖️ **Приймання скасовано**"}
+        tail = {"listening": "Називай, що прийшло. «Все» — записати.",
+                "confirming": "«Так» — записати, «ні» — продовжити."}
+        return "\n\n".join(x for x in (head.get(status, "📦 **Приймання**"),
+                                        lines or "_(поки порожньо)_", tail.get(status, "")) if x)
 
 
 def norm(text: str) -> str:

@@ -37,10 +37,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: VoiceConfigEntry) -> boo
             _LOGGER.error("telegram users: bad line %r", str(err))
             users = {}
         if users:
-            bridge = TelegramBridge(hass, entry, entry.runtime_data, session,
-                                    opts[CONF_TG_URL], opts[CONF_TG_TOKEN], users)
-            hass.data.setdefault(DOMAIN, {})[f"telegram_{entry.entry_id}"] = bridge
-            bridge.start()
+            TelegramBridge(hass, entry, entry.runtime_data, session,
+                           opts[CONF_TG_URL], opts[CONF_TG_TOKEN], users).start()
     return True
 
 
@@ -52,5 +50,4 @@ async def async_unload_entry(hass: HomeAssistant, entry: VoiceConfigEntry) -> bo
     ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if ok:
         hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
-        hass.data.get(DOMAIN, {}).pop(f"telegram_{entry.entry_id}", None)
     return ok
